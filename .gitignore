@@ -5,3 +5,7 @@ __pycache__/
 .env
 .env.*
 /project/alerts/
+
+/project/chroma_db/
+*.tmp
+/alerts/
