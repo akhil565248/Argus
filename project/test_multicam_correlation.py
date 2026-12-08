@@ -194,6 +194,32 @@ class MultiCamCorrelationTests(unittest.TestCase):
             self.assertFalse(g["is_multicam"])
             self.assertEqual(len(g["items"]), 1)
 
+    def test_attribute_and_type_filters_reject_unrelated_simultaneous_bags(self) -> None:
+        captions = {
+            "cam_a_bp": ("cam_a", "The image shows a black backpack laying on its side on a white tiled floor."),
+            "cam_b_hb": ("cam_b", "The image shows a black handbag laying on its side on a white tiled floor."),
+            "cam_c_red_bp": ("cam_c", "The image shows a red backpack laying on its side on a white tiled floor."),
+            "cam_d_carried_bp": ("cam_d", "In the image, there is a black backpack being carried by someone's legs."),
+            "cam_e_bp": ("cam_e", "The image shows a dark backpack laying on its side on a white tiled floor."),
+        }
+        results = [
+            {
+                "id": eid,
+                "document": doc,
+                "metadata": {"camera_id": cam, "video_timestamp_sec": 50.0, "resolution_status": "UNRESOLVED"},
+                "similarity": 0.90 - idx * 0.02,
+            }
+            for idx, (eid, (cam, doc)) in enumerate(captions.items())
+        ]
+        embeddings = {eid: self.embedder.encode(doc).tolist() for eid, (_, doc) in captions.items()}
+        groups = group_multicam_results(results, embeddings, time_window_sec=15, min_cross_cam_sim=0.65)
+        grouped_sets = [set(g["event_ids"]) for g in groups]
+        # Only cam_a_bp (black backpack) and cam_e_bp (dark backpack) may merge.
+        self.assertIn({"cam_a_bp", "cam_e_bp"}, grouped_sets)
+        self.assertIn({"cam_b_hb"}, grouped_sets)
+        self.assertIn({"cam_c_red_bp"}, grouped_sets)
+        self.assertIn({"cam_d_carried_bp"}, grouped_sets)
+
     def test_group_resolution_updates_all_members_in_chromadb(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
             collection = self._seed_temp_collection(tmp_dir)

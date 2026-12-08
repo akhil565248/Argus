@@ -36,8 +36,9 @@ POLL_INTERVAL = 2.0                            # seconds between scans
 DEFAULT_BATCH_SIZE = 4
 
 VLM_PROMPT = (
-    "Describe only what is clearly visible about this item: its type, color, "
-    "material, straps, or logos. Do not guess hidden contents."
+    "Describe the bag or object in this image, including its type, "
+    "dominant color, size or style, straps, and the immediate floor, "
+    "pavement, or seat surface around it."
 )
 
 
@@ -115,7 +116,7 @@ def process_alert(json_path: str, alerts_dir: Optional[str] = None) -> bool:
                     "images": [crop_path],
                 }
             ],
-            options={"temperature": 0.1, "num_predict": 100, "repeat_penalty": 1.2},
+            options={"temperature": 0.1, "num_predict": 100, "repeat_penalty": 1.1},
         )
         caption = _trim_to_sentences(response["message"]["content"].strip(), max_sentences=2)
         if not caption:

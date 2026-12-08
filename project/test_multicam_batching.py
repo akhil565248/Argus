@@ -1146,6 +1146,312 @@ class MultiCamBatchingTests(unittest.TestCase):
             )
             self.assertIn("Pacing / headroom       : off (unthrottled)", multi_out)
 
+    def test_stage2_cli_defaults_and_validation(self) -> None:
+        defaults = phase1_main.parse_args(["sample2.mp4"])
+        self.assertFalse(defaults.dynamic_load_balance)
+        self.assertEqual(defaults.max_frame_stride, 6)
+        self.assertEqual(defaults.alert_backlog_threshold, 15)
+
+        configured = phase1_main.parse_args(
+            [
+                "--sources",
+                "a.mp4",
+                "b.mp4",
+                "--camera-ids",
+                "cam_a",
+                "cam_b",
+                "--frame-stride",
+                "2",
+                "--max-frame-stride",
+                "5",
+                "--alert-backlog-threshold",
+                "8",
+                "--dynamic-load-balance",
+                "--headless",
+            ]
+        )
+        self.assertTrue(configured.dynamic_load_balance)
+        self.assertEqual(configured.frame_stride, 2)
+        self.assertEqual(configured.max_frame_stride, 5)
+        self.assertEqual(configured.alert_backlog_threshold, 8)
+
+        invalid_invocations = [
+            ["sample2.mp4", "--max-frame-stride", "0"],
+            ["sample2.mp4", "--frame-stride", "4", "--max-frame-stride", "3"],
+            ["sample2.mp4", "--alert-backlog-threshold", "-1"],
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            for argv in invalid_invocations:
+                with self.subTest(argv=argv):
+                    with self.assertRaises(SystemExit):
+                        phase1_main.parse_args(argv)
+
+    def test_dynamic_load_balancer_latency_hysteresis_and_fsm_rescaling(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            vid_a = os.path.join(tmp_dir, "cam_a.avi")
+            _write_tagged_video(vid_a, num_frames=4, cam_tag=1, fps=30.0)
+            tracker_cfg = phase1_main.load_tracker_config(
+                phase1_main._resolve_project_asset("custom_bytetrack.yaml")
+            )
+            stream_a = phase1_main.init_camera_stream(
+                source=vid_a,
+                camera_id="cam_a",
+                tracker_cfg=tracker_cfg,
+                frame_stride=1,
+                start_frame=0,
+                abandoned_seconds=2.0,
+            )
+            self.assertIsNotNone(stream_a)
+            try:
+                # 30 fps * 2.0s = 60 frames initially at stride=1.
+                self.assertEqual(stream_a.effective_fps, 30.0)
+                self.assertEqual(stream_a.fsm.abandoned_frame_limit, 60)
+                self.assertEqual(stream_a.tracker.max_frames_lost, 45)
+
+                # Put a tracked bag halfway through WARNING (30 frames = 1.0s elapsed).
+                bag = SimpleNamespace(
+                    id=SimpleNamespace(item=lambda: 1),
+                    xyxy=np.array([[10.0, 10.0, 50.0, 50.0]]),
+                )
+                owner = SimpleNamespace(
+                    id=SimpleNamespace(item=lambda: 10),
+                    xyxy=np.array([[15.0, 10.0, 55.0, 60.0]]),
+                )
+                far_owner = SimpleNamespace(
+                    id=SimpleNamespace(item=lambda: 10),
+                    xyxy=np.array([[250.0, 10.0, 290.0, 60.0]]),
+                )
+                stream_a.fsm.update([bag], [owner])
+                stream_a.fsm.update([bag], [far_owner])
+                for _ in range(30):
+                    stream_a.fsm.update([bag], [far_owner])
+                self.assertEqual(stream_a.fsm.bag_memory[1]["state"], "WARNING")
+                self.assertEqual(stream_a.fsm.bag_memory[1]["frames_alone"], 30)
+
+                balancer = phase1_main.DynamicLoadBalancer(
+                    base_frame_stride=1,
+                    max_frame_stride=3,
+                    base_max_batch_size=0,
+                    alerts_dir=tmp_dir,
+                    alert_backlog_threshold=15,
+                    target_fps=20.0,  # 50ms budget; underload < 32.5ms
+                )
+                self.assertAlmostEqual(balancer.step_budget_ms, 50.0)
+
+                # Single overload spike followed by healthy latency must NOT trigger adaptation.
+                with contextlib.redirect_stdout(io.StringIO()):
+                    balancer.record_step(150.0, [stream_a])
+                    balancer.record_step(40.0, [stream_a])
+                    balancer.record_step(40.0, [stream_a])
+                    balancer.record_step(40.0, [stream_a])
+                self.assertEqual(balancer.active_stride, 1)
+                self.assertEqual(balancer.stride_adaptations, 0)
+
+                # Sustained high latency (80ms > 50ms) scales stride 1 -> 2 -> 3 (capped at 3).
+                with contextlib.redirect_stdout(io.StringIO()):
+                    for _ in range(12):
+                        balancer.record_step(80.0, [stream_a])
+                self.assertEqual(balancer.active_stride, 3)
+                self.assertEqual(balancer.min_stride, 1)
+                self.assertEqual(balancer.max_stride, 3)
+                self.assertEqual(balancer.stride_adaptations, 2)
+                self.assertAlmostEqual(stream_a.effective_fps, 10.0)
+                self.assertEqual(stream_a.fsm.abandoned_frame_limit, 20)
+                self.assertEqual(stream_a.tracker.max_frames_lost, 15)
+                # 1.0s already elapsed (30 frames @ 30fps -> 10 frames @ 10fps); 10 more frames hits 2.0s.
+                self.assertEqual(stream_a.fsm.bag_memory[1]["frames_alone"], 10)
+                self.assertEqual(stream_a.fsm.bag_memory[1]["state"], "WARNING")
+                for _ in range(9):
+                    mem = stream_a.fsm.update([bag], [far_owner])
+                    self.assertEqual(mem[1]["state"], "WARNING")
+                mem = stream_a.fsm.update([bag], [far_owner])
+                self.assertEqual(mem[1]["state"], "ABANDONED")
+                self.assertEqual(mem[1]["frames_alone"], 20)
+
+                # Sustained low latency (10ms < 32.5ms) scales stride back down 3 -> 2 -> 1.
+                with contextlib.redirect_stdout(io.StringIO()):
+                    for _ in range(16):
+                        balancer.record_step(10.0, [stream_a])
+                self.assertEqual(balancer.active_stride, 1)
+                self.assertEqual(balancer.stride_adaptations, 4)
+                self.assertAlmostEqual(stream_a.effective_fps, 30.0)
+                self.assertEqual(stream_a.fsm.abandoned_frame_limit, 60)
+                self.assertEqual(stream_a.tracker.max_frames_lost, 45)
+            finally:
+                stream_a.cap.release()
+
+    def test_dynamic_load_balance_high_then_low_latency_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            vid_a = os.path.join(tmp_dir, "cam_a.avi")
+            vid_b = os.path.join(tmp_dir, "cam_b.avi")
+            alerts_dir = os.path.join(tmp_dir, "alerts")
+            _write_tagged_video(vid_a, num_frames=54, cam_tag=1, fps=10.0)
+            _write_tagged_video(vid_b, num_frames=54, cam_tag=2, fps=10.0)
+
+            call_counter = {"n": 0}
+            seen_strides: list[int] = []
+
+            class _AdaptiveLatencyFakeYOLO:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, frames, **kwargs):
+                    call_counter["n"] += 1
+                    # First 10 inference steps exceed 10ms budget (20ms); remaining steps are fast (~0ms).
+                    if call_counter["n"] <= 10:
+                        deadline = time.perf_counter() + 0.020
+                        while time.perf_counter() < deadline:
+                            pass
+                    empty = np.zeros((0, 6), dtype=np.float32)
+                    return [
+                        SimpleNamespace(boxes=Boxes(empty, frame.shape[:2])) for frame in frames
+                    ]
+
+            orig_collect = phase1_main.collect_tick_batch
+
+            def _spy_collect(*args, **kwargs):
+                seen_strides.append(kwargs["frame_stride"])
+                return orig_collect(*args, **kwargs)
+
+            stdout_buf = io.StringIO()
+            with mock.patch.object(phase1_main, "YOLO", _AdaptiveLatencyFakeYOLO):
+                with mock.patch.object(phase1_main, "collect_tick_batch", side_effect=_spy_collect):
+                    with mock.patch.object(phase1_main.time, "sleep"):
+                        with contextlib.redirect_stdout(stdout_buf):
+                            phase1_main.main(
+                                [
+                                    "--sources",
+                                    vid_a,
+                                    vid_b,
+                                    "--camera-ids",
+                                    "cam_a",
+                                    "cam_b",
+                                    "--frame-stride",
+                                    "1",
+                                    "--max-frame-stride",
+                                    "3",
+                                    "--target-fps",
+                                    "100",
+                                    "--abandoned-seconds",
+                                    "1.0",
+                                    "--dynamic-load-balance",
+                                    "--alerts-dir",
+                                    alerts_dir,
+                                    "--headless",
+                                ]
+                            )
+
+            output = stdout_buf.getvalue()
+            # Stride must climb from 1 up to max_frame_stride=3 during overload, then return to 1.
+            self.assertEqual(seen_strides[0], 1)
+            self.assertEqual(max(seen_strides), 3)
+            self.assertEqual(seen_strides[-1], 1)
+            self.assertIn("[DYN-LB] Stride adapted 1 -> 2 (reason=overload", output)
+            self.assertIn("cam_a=5.00fps(limit=5), cam_b=5.00fps(limit=5)", output)
+            self.assertIn("[DYN-LB] Stride adapted 2 -> 3 (reason=overload", output)
+            self.assertIn("cam_a=3.33fps(limit=3), cam_b=3.33fps(limit=3)", output)
+            self.assertIn("[DYN-LB] Stride adapted 3 -> 2 (reason=underutilized", output)
+            self.assertIn("[DYN-LB] Stride adapted 2 -> 1 (reason=underutilized", output)
+            self.assertIn("cam_a=10.00fps(limit=10), cam_b=10.00fps(limit=10)", output)
+            self.assertIn("Step latency (ms)       : p95=", output)
+            self.assertIn("stride(min/max/final)=1/3/1", output)
+            self.assertIn("adaptations=4 (stride=4, batch=0)", output)
+            self.assertIn("effective_fps=10.00", output)
+            self.assertAlmostEqual(
+                phase1_main.compute_step_budget_ms(),
+                phase1_main.DEFAULT_STEP_BUDGET_MS,
+            )
+
+    def test_dynamic_load_balance_queue_backlog_throttles_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            vid_a = os.path.join(tmp_dir, "cam_a.avi")
+            vid_b = os.path.join(tmp_dir, "cam_b.avi")
+            vid_c = os.path.join(tmp_dir, "cam_c.avi")
+            alerts_dir = os.path.join(tmp_dir, "alerts")
+            os.makedirs(alerts_dir, exist_ok=True)
+
+            _write_tagged_video(vid_a, num_frames=4, cam_tag=1, fps=10.0)
+            _write_tagged_video(vid_b, num_frames=4, cam_tag=3, fps=10.0)
+            _write_tagged_video(vid_c, num_frames=4, cam_tag=2, fps=10.0)
+
+            # Pre-seed 4 pending VLM alerts exceeding threshold=2.
+            seeded_paths: list[str] = []
+            for idx in range(1, 5):
+                p = os.path.join(alerts_dir, f"alert_seed_20261207_00000{idx}_metadata_{idx}.json")
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump({"camera_id": "seed", "status": "pending_vlm_review"}, f)
+                seeded_paths.append(p)
+
+            batch_sizes: list[int] = []
+            turn_history: list[list[int]] = []
+            call_count = {"n": 0}
+
+            class _FakeYOLO:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, frames, **kwargs):
+                    call_count["n"] += 1
+                    batch_sizes.append(len(frames))
+                    turns = [_decode_cam_tag(frame) for frame in frames]
+                    turn_history.append(turns)
+
+                    # Simulate VLM worker draining the alert queue after 3 throttled ticks.
+                    if call_count["n"] == 3:
+                        for p in seeded_paths:
+                            with open(p, "w", encoding="utf-8") as f:
+                                json.dump({"camera_id": "seed", "status": "vlm_completed"}, f)
+
+                    empty = np.zeros((0, 6), dtype=np.float32)
+                    return [
+                        SimpleNamespace(boxes=Boxes(empty, frame.shape[:2])) for frame in frames
+                    ]
+
+            stdout_buf = io.StringIO()
+            with mock.patch.object(phase1_main, "YOLO", _FakeYOLO):
+                with contextlib.redirect_stdout(stdout_buf):
+                    phase1_main.main(
+                        [
+                            "--sources",
+                            vid_a,
+                            vid_b,
+                            vid_c,
+                            "--camera-ids",
+                            "cam_a",
+                            "cam_b",
+                            "cam_c",
+                            "--max-batch-size",
+                            "0",
+                            "--alert-backlog-threshold",
+                            "2",
+                            "--dynamic-load-balance",
+                            "--alerts-dir",
+                            alerts_dir,
+                            "--headless",
+                        ]
+                    )
+
+            output = stdout_buf.getvalue()
+            # Ticks 1..4 run throttled at cap=1 in fair round-robin order ([1], [3], [2], [1]);
+            # at end of step 4, queue check observes drained backlog and restores unlimited batching.
+            self.assertEqual(batch_sizes[:4], [1, 1, 1, 1])
+            self.assertEqual(turn_history[:4], [[1], [3], [2], [1]])
+            self.assertEqual(max(batch_sizes[4:]), 3)
+            self.assertIn(
+                "[DYN-LB] Batch cap throttled unlimited -> 1 (pending_alerts=4, threshold=2)",
+                output,
+            )
+            self.assertIn(
+                "[DYN-LB] Batch cap restored 1 -> unlimited (pending_alerts=0, threshold=2)",
+                output,
+            )
+            self.assertIn("final_cap=unlimited", output)
+            self.assertIn("adaptations=2 (stride=0, batch=2)", output)
+            self.assertIn("max_pending=4", output)
+            self.assertIn("[cam_a] read=4, inferred=4", output)
+            self.assertIn("[cam_b] read=4, inferred=4", output)
+            self.assertIn("[cam_c] read=4, inferred=4", output)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

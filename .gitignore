@@ -7,5 +7,6 @@ __pycache__/
 /project/alerts/
 
 /project/chroma_db/
+/project/eval_results/
 *.tmp
 /alerts/

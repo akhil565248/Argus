@@ -56,15 +56,17 @@ class ResourceOptimizationTests(unittest.TestCase):
         self.assertEqual(defaults.frame_stride, 1)
         self.assertEqual(defaults.imgsz, 640)
         self.assertEqual(defaults.resize_width, 0)
+        self.assertAlmostEqual(defaults.new_track_thresh, 0.42)
         self.assertFalse(defaults.headless)
         self.assertEqual(defaults.alerts_dir, os.path.join(PROJECT_ROOT, "alerts"))
 
         custom = phase1_main.parse_args(
-            ["clip.mp4", "--frame-stride", "3", "--imgsz", "416", "--resize-width", "480", "--headless"]
+            ["clip.mp4", "--frame-stride", "3", "--imgsz", "416", "--resize-width", "480", "--new-track-thresh", "0.55", "--headless"]
         )
         self.assertEqual(custom.frame_stride, 3)
         self.assertEqual(custom.imgsz, 416)
         self.assertEqual(custom.resize_width, 480)
+        self.assertAlmostEqual(custom.new_track_thresh, 0.55)
         self.assertTrue(custom.headless)
 
         with contextlib.redirect_stderr(io.StringIO()):
@@ -74,6 +76,49 @@ class ResourceOptimizationTests(unittest.TestCase):
                 phase1_main.parse_args(["clip.mp4", "--imgsz", "0"])
             with self.assertRaises(SystemExit):
                 phase1_main.parse_args(["clip.mp4", "--resize-width", "-10"])
+            with self.assertRaises(SystemExit):
+                phase1_main.parse_args(["clip.mp4", "--new-track-thresh", "0"])
+            with self.assertRaises(SystemExit):
+                phase1_main.parse_args(["clip.mp4", "--new-track-thresh", "1.2"])
+
+    def test_tracker_config_thresholds_scaling_and_delayed_owner_grace(self) -> None:
+        cfg = phase1_main.load_tracker_config(phase1_main._resolve_project_asset("custom_bytetrack.yaml"))
+        self.assertAlmostEqual(cfg.new_track_thresh, 0.42)
+        self.assertAlmostEqual(cfg.track_high_thresh, 0.42)
+        self.assertAlmostEqual(cfg.track_low_thresh, 0.10)
+        self.assertEqual(cfg.track_buffer, 45)
+
+        cfg_s1 = phase1_main.build_stream_tracker_config(cfg, frame_stride=1)
+        cfg_s3 = phase1_main.build_stream_tracker_config(cfg, frame_stride=3)
+        cfg_s5 = phase1_main.build_stream_tracker_config(cfg, frame_stride=5, new_track_thresh=0.35)
+        self.assertEqual(cfg_s1.track_buffer, 45)
+        self.assertEqual(cfg_s3.track_buffer, 15)
+        self.assertEqual(cfg_s5.track_buffer, 12)
+        self.assertAlmostEqual(cfg_s5.new_track_thresh, 0.35)
+        self.assertAlmostEqual(cfg_s5.track_high_thresh, 0.35)
+
+        # Delayed initialization within 1.5x proximity_thresh binds owner during first few frames.
+        fsm = phase1_main.AutoFindFSM(distance_threshold=100, abandoned_frame_limit=3, initial_owner_frames=3)
+        bag = [_DummyBox(1, 24, [0, 0, 20, 20])]       # center (10, 10)
+        owner_delayed = [_DummyBox(10, 0, [130, 0, 150, 20])]  # center (140, 10) -> dist 130 (< 150 = 1.5x)
+        owner_gone = [_DummyBox(10, 0, [400, 0, 420, 20])]
+
+        mem = fsm.update(bag, owner_delayed)
+        self.assertEqual(mem[1]["owner_id"], 10)
+        self.assertEqual(mem[1]["state"], "IN_TRANSIT")
+        mem = fsm.update(bag, owner_gone)
+        self.assertEqual(mem[1]["state"], "WARNING")
+        for _ in range(3):
+            mem = fsm.update(bag, owner_gone)
+        self.assertEqual(mem[1]["state"], "ABANDONED")
+
+        # Permanent unowned background object (> 1.5x away) stays UNVERIFIED with owner_id=None.
+        fsm_unowned = phase1_main.AutoFindFSM(distance_threshold=100, abandoned_frame_limit=2, initial_owner_frames=3)
+        far_stranger = [_DummyBox(20, 0, [200, 0, 220, 20])]  # center (210, 10) -> dist 200 (>= 150)
+        for _ in range(6):
+            umem = fsm_unowned.update([_DummyBox(2, 26, [0, 0, 20, 20])], far_stranger)
+            self.assertIsNone(umem[2]["owner_id"])
+            self.assertEqual(umem[2]["state"], "UNVERIFIED")
 
     def test_effective_fps_and_fsm_real_world_duration(self) -> None:
         self.assertAlmostEqual(phase1_main.compute_effective_fps(30.0, 3), 10.0)
